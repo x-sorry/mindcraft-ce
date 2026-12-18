@@ -22,10 +22,12 @@ import { DecisionService } from './decisions.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
 import { pushPositionIfMoved } from './topography/service.js';
 import { Feed } from './topography/feed.js';
+import { createPerception } from './perception/perception.js';
+import { sightRules } from './perception/rules.js';
 
 /** The chat command that applies a profile's skin, or null when the profile doesn't set one. */
 export function skinCommand(profile) {
-    return profile?.skin ? `/skin set URL ${profile.skin.model} ${profile.skin.path}` : null;
+    return profile?.skin ? `/skin set web ${profile.skin.model || "slim"} "${profile.skin.path}"` : null;
 }
 
 export class Agent {
@@ -91,6 +93,7 @@ export class Agent {
         // Connection Handler
         const onDisconnect = (event, reason) => {
             if (this._disconnectHandled) return;
+            this.perception?.stop();
             this._disconnectHandled = true;
 
             // Log and Analyze
@@ -117,7 +120,7 @@ export class Agent {
             console.log(this.name, 'logged in!');
             serverProxy.login();
             
-            // Set skin for profile, requires Fabric Tailor. (https://modrinth.com/mod/fabrictailor)
+            // Set skin for profile, requires SkinRestorer on the server. (https://modrinth.com/mod/skinrestorer)
             // With no skin configured nothing is sent: "/skin clear" is an unknown command on every
             // server without that mod, and shows up in its log at each login.
             const skin = skinCommand(this.prompter.profile);
@@ -133,6 +136,18 @@ export class Agent {
             try {
                 clearTimeout(spawnTimeout);
                 addBrowserViewer(this.bot, count_id);
+                // The server tells Mineflayer about entities and blocks beyond walls. A player
+                // cannot see those. Attach the existing ray/field-of-view perception engine so
+                // planning, queries and combat share one honest account of what Kimi knows.
+                try {
+                    this.perception = createPerception({ bot: this.bot, rules: sightRules() });
+                    this.perception.start();
+                    this.bot.perception = this.perception;
+                    console.log('[Perception] Survival sight, name tags and hearing are active.');
+                } catch (error) {
+                    this.perception = null;
+                    console.warn('[Perception] Could not initialise; using Mineflayer world view:', error.stack || error);
+                }
                 console.log('Initializing vision intepreter...');
                 this.vision_interpreter = new VisionInterpreter(this, settings.allow_vision);
 
@@ -181,9 +196,21 @@ export class Agent {
         const respondFunc = async (username, message) => {
             if (message === "") return;
             if (username === this.name) return;
-            if (settings.only_chat_with.length > 0 && !settings.only_chat_with.includes(username)) return;
+            if (settings.respond_to?.length > 0 && !settings.respond_to.includes(username)) return;
             try {
                 if (ignore_messages.some((m) => message.startsWith(m))) return;
+
+                // Some offline-mode chat bridges surface one player line through both
+                // Mineflayer chat event paths. Deduplicate the same sender/text burst.
+                const inboundKey = `${username}\0${message}`;
+                const now = Date.now();
+                this._recentInboundMessages ??= new Map();
+                const previousAt = this._recentInboundMessages.get(inboundKey) || 0;
+                if (now - previousAt < 1500) return;
+                this._recentInboundMessages.set(inboundKey, now);
+                for (const [key, at] of this._recentInboundMessages) {
+                    if (now - at > 3000) this._recentInboundMessages.delete(key);
+                }
 
                 this.shut_up = false;
 
@@ -206,8 +233,9 @@ export class Agent {
         this.bot.on('whisper', respondFunc);
         
         this.bot.on('chat', (username, message) => {
-            if (serverProxy.getNumOtherAgents() > 0) return;
-            // only respond to open chat messages when there are no other agents
+            // Always accept public chat. respondFunc already identifies and filters
+            // other Mindcraft agents; the old global agent-count gate also blocked
+            // real players whenever any second agent process was registered.
             respondFunc(username, message);
         });
 
@@ -217,7 +245,10 @@ export class Agent {
             minHunger: 14,
             bannedFood: ["rotten_flesh", "spider_eye", "poisonous_potato", "pufferfish", "chicken"]
         });
-        this.bot.autoEat.enableAuto();
+        // Food is a shared survival resource. The auto-eat plugin was silently consuming
+        // cooked food the Task agent had just prepared for a starving player. Let Brain/Task
+        // choose when Kimi eats, so player food deliveries cannot vanish between tools.
+        this.bot.autoEat.disableAuto();
 
         if (save_data?.self_prompt) {
             if (init_message) {
@@ -238,9 +269,10 @@ export class Agent {
         else if (init_message) {
             await this.handleMessage('system', init_message, 2);
         }
-        else {
+        else if (!this.prompter.use_brain) {
             this.openChat("Hello world! I am "+this.name);
         }
+        // Brain/RP profiles handle startup greetings through their character voice.
     }
 
     checkAllPlayersPresent() {
@@ -434,13 +466,21 @@ export class Agent {
             convoManager.sendToBot(to_player, message);
         }
         else {
-            // otherwise, use open chat
-            this.openChat(message);
-            // note that to_player could be another bot, but if we get here the conversation has ended
+            // Route replies to the player directly: the server logs Kimi's public
+            // messages, but the connected client is not receiving those broadcasts.
+            await this.openChat(message, self_prompt ? null : to_player);
         }
     }
 
-    async openChat(message) {
+    async openChat(message, recipient = null) {
+        message = String(message || '').replace(/\s+/g, ' ').trim();
+        // Never leak native tool-call syntax or structured model output into Minecraft chat.
+        if (!message || /\bTool call\s+[A-Za-z_][A-Za-z0-9_]*\s*:/i.test(message) || /^\s*[\[{]/.test(message)) {
+            console.log(`[ChatGuard] Suppressed internal/non-conversational output from ${this.name}.`);
+            return;
+        }
+        // Preserve the complete reply. Mineflayer splits long chat at protocol-safe
+        // character boundaries; keepChatPiecesPlain sanitises each resulting packet.
         let to_translate = message;
         let remaining = '';
         let command_name = containsCommand(message);
@@ -465,7 +505,13 @@ export class Agent {
             if (settings.speak) {
                 speak(to_translate, this.prompter.profile.speak_model);
             }
-            if (settings.chat_ingame) {this.bot.chat(message);}
+            if (settings.chat_ingame) {
+                // Use ordinary player chat. The Fabric Kimi Public Chat Bridge relays
+                // unsigned offline-mode Mineflayer chat to every connected player as
+                // a normal <Kimi> message, preserving native player-chat presentation.
+                this.bot.chat(message);
+                console.log('[ChatDelivery] ordinary public player chat queued' + (recipient ? ' for ' + recipient : '') + ': ' + message);
+            }
             sendOutputToServer(this.name, message);
         }
     }
@@ -614,6 +660,16 @@ export class Agent {
     }
 
     killAll() {
+        // The legacy task validator used to shut down the entire MindServer when
+        // its one-shot task completed. Brain/Task mode is persistent autonomy:
+        // completing that legacy task must never disconnect the companion or
+        // terminate the MindServer that also carries chat and state updates.
+        if (this.agentSystem || this.prompter?.use_tools || settings.use_brain_agent || settings.use_function_calling) {
+            console.log(`[${this.name}] Persistent companion mode: legacy task completion will not shut down the agent.`);
+            if (this.task) this.task.data = null;
+            this.agentSystem.wake('system','The legacy one-shot task completed. Continue with the next useful survival objective near Zana.');
+            return;
+        }
         serverProxy.shutdown();
     }
 }

@@ -15,7 +15,7 @@ public final class PublicChatBridge implements ModInitializer {
     @Override
     public void onInitialize() {
         ServerMessageEvents.CHAT_MESSAGE.register((PlayerChatMessage message, ServerPlayer sender, net.minecraft.network.chat.ChatType.Bound type) -> {
-            if (message.signature() != null) return;
+            if (message.hasSignature()) return;
 
             Component line = Component.literal("<")
                 .append(sender.getName())
